@@ -26,6 +26,58 @@ def mask_key(key: str) -> str:
     return key[:6] + "..." + key[-4:]
 
 
+GEMINI_DEFAULT_MODEL = "gemini-3.5-flash-lite"
+GEMINI_MAX_ATTEMPTS = 3
+
+
+def is_transient_gemini_error(exc: Exception) -> bool:
+    """Returns True for retryable Gemini errors (503 high demand, 429, timeouts)."""
+    text = str(exc).lower()
+    markers = (
+        "503", "429", "500", "unavailable", "high demand",
+        "overloaded", "resource_exhausted", "deadline", "timed out", "timeout",
+    )
+    return any(marker in text for marker in markers)
+
+
+def get_gemini_model_name() -> str:
+    """Resolves the configured Gemini model, falling back to a supported default."""
+    return (getattr(settings, "gemini_model", "") or GEMINI_DEFAULT_MODEL).strip()
+
+
+async def generate_gemini_text(api_key: str, prompt: str) -> str:
+    """
+    Calls Gemini with exponential backoff for transient errors.
+    Model is resolved from GEMINI_MODEL (default: gemini-3.5-flash-lite).
+    """
+    if genai is None:
+        raise RuntimeError("google-genai is not installed.")
+
+    model_name = get_gemini_model_name()
+
+    def _call() -> str:
+        client = genai.Client(api_key=api_key)
+        response = client.models.generate_content(model=model_name, contents=prompt)
+        return response.text
+
+    last_exception: Optional[Exception] = None
+    for attempt in range(GEMINI_MAX_ATTEMPTS):
+        try:
+            return await asyncio.to_thread(_call)
+        except Exception as e:
+            last_exception = e
+            if attempt < GEMINI_MAX_ATTEMPTS - 1 and is_transient_gemini_error(e):
+                delay = 2 ** attempt
+                logger.warning(
+                    f"Gemini model {model_name} transient error (attempt {attempt + 1}/{GEMINI_MAX_ATTEMPTS}): {e}. Retrying in {delay}s..."
+                )
+                await asyncio.sleep(delay)
+                continue
+            raise
+
+    raise last_exception  # type: ignore[misc]
+
+
 class TranslationService:
     """Service for translating SRT subtitles into Persian using Google Translate or AI models (Groq/Gemini)."""
 
@@ -222,17 +274,10 @@ class TranslationService:
                 masked = mask_key(api_key)
                 logger.info(f"Fallback: Sending SRT content to Gemini using key [{masked}] (attempt {attempt + 1}/{max_attempts})...")
 
-                def _do_gemini_translate(key: str):
-                    client = genai.Client(api_key=key)
-                    full_prompt = f"{system_prompt}\n\n{user_prompt}"
-                    response = client.models.generate_content(
-                        model="gemini-2.5-flash",
-                        contents=full_prompt,
-                    )
-                    return response.text
+                full_prompt = f"{system_prompt}\n\n{user_prompt}"
 
                 try:
-                    raw_response = await asyncio.to_thread(_do_gemini_translate, api_key)
+                    raw_response = await generate_gemini_text(api_key, full_prompt)
                     if raw_response:
                         clean_srt = clean_srt_response(raw_response)
                         logger.info(f"Persian subtitle translation completed successfully via Gemini fallback with key [{masked}].")
@@ -317,17 +362,10 @@ class TranslationService:
                 if not api_key:
                     break
 
-                def _do_gemini_subject(key: str):
-                    client = genai.Client(api_key=key)
-                    full_prompt = f"{system_prompt}\n\n{user_prompt}"
-                    response = client.models.generate_content(
-                        model="gemini-2.5-flash",
-                        contents=full_prompt,
-                    )
-                    return response.text
+                full_prompt = f"{system_prompt}\n\n{user_prompt}"
 
                 try:
-                    raw_response = await asyncio.to_thread(_do_gemini_subject, api_key)
+                    raw_response = await generate_gemini_text(api_key, full_prompt)
                     if raw_response:
                         subj = _clean_subject(raw_response)
                         logger.info(f"Generated Persian subject via Gemini fallback: {subj}")

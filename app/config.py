@@ -7,12 +7,13 @@ logger = logging.getLogger("clip_srt_bot")
 
 class Settings(BaseSettings):
     app_name: str = "SubCraft"
-    app_version: str = "0.9.1"
+    app_version: str = "0.9.2"
     telegram_bot_token: str = ""
     groq_api_key: str = ""
     groq_translate_model: str = "openai/gpt-oss-120b"
     gemini_api_key: str = ""
     gemini_api_keys: str = ""
+    gemini_model: str = "gemini-3.5-flash-lite"
     render_external_url: str = ""
     webhook_secret: Optional[str] = None
     port: int = 8000
