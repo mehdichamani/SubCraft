@@ -43,6 +43,20 @@ def get_cookies_content(cookies_str: str) -> str:
         return cookies_str
 
 from app.services.cookie_manager import cookie_manager
+from app.services.proxy_manager import get_proxy_url
+
+PROXY_RETRY_MARKERS = (
+    "429", "403", "too many requests", "forbidden",
+    "sign in to confirm", "not a bot", "confirm you're not a bot",
+    "failed to extract any player response", "unable to download",
+    "unable to extract", "http error 5",
+)
+
+
+def is_proxy_retryable_error(error: Exception) -> bool:
+    """Returns True when a failure looks like a YouTube IP block/rate limit worth retrying via proxy."""
+    text = str(error).lower()
+    return any(marker in text for marker in PROXY_RETRY_MARKERS)
 
 def _setup_cookie_file(ydl_opts: dict) -> Optional[str]:
     """Applies cookie configuration to ydl_opts and returns temp_cookie_path if created."""
@@ -264,8 +278,11 @@ class DownloaderService:
 
         logger.info(f"Downloading media from URL: {url} via yt-dlp...")
 
-        def _do_download():
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        def _do_download(proxy_url: Optional[str] = None):
+            opts = dict(ydl_opts)
+            if proxy_url:
+                opts['proxy'] = proxy_url
+            with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(url, download=True)
                 if not info:
                     raise RuntimeError(f"Could not extract info for URL {url}")
@@ -295,8 +312,21 @@ class DownloaderService:
             logger.info(f"Web media downloaded successfully: {downloaded_path} (Title: {title}, Channel: {channel})")
             return downloaded_path, title, channel
         except Exception as e:
-            logger.error(f"yt-dlp download failed for {url}: {e}")
-            raise RuntimeError(f"Media download failed: {str(e)[:200]}")
+            logger.warning(f"Direct yt-dlp download failed for {url}: {e}")
+
+            proxy_url = get_proxy_url() if is_proxy_retryable_error(e) else None
+            if not proxy_url:
+                logger.error(f"yt-dlp download failed for {url}: {e}")
+                raise RuntimeError(f"Media download failed: {str(e)[:200]}")
+
+            logger.warning(f"Retrying yt-dlp download via proxy ({proxy_url}) for {url}...")
+            try:
+                downloaded_path, title, channel = await asyncio.to_thread(_do_download, proxy_url)
+                logger.info(f"Web media downloaded successfully via proxy: {downloaded_path} (Title: {title}, Channel: {channel})")
+                return downloaded_path, title, channel
+            except Exception as proxy_error:
+                logger.error(f"yt-dlp download via proxy failed for {url}: {proxy_error}")
+                raise RuntimeError(f"Media download failed: {str(proxy_error)[:200]}")
         finally:
             if temp_cookie_path:
                 try:

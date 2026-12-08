@@ -7,7 +7,7 @@ logger = logging.getLogger("clip_srt_bot")
 
 class Settings(BaseSettings):
     app_name: str = "SubCraft"
-    app_version: str = "0.9.3"
+    app_version: str = "0.9.4"
     telegram_bot_token: str = ""
     groq_api_key: str = ""
     groq_translate_model: str = "openai/gpt-oss-120b"
@@ -22,6 +22,9 @@ class Settings(BaseSettings):
     cookies: Optional[str] = None
     admin_password: Optional[str] = None
     database_url: Optional[str] = None
+    ytdlp_proxy: Optional[str] = None
+    shadowsocks_url: Optional[str] = None
+    shadowsocks_local_port: int = 1080
 
     model_config = SettingsConfigDict(
         env_file=".env",

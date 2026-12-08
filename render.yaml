@@ -25,5 +25,11 @@ services:
         sync: false
       - key: COOKIES
         sync: false
+      - key: SHADOWSOCKS_URL
+        sync: false
+      - key: YTDLP_PROXY
+        sync: false
+      - key: SHADOWSOCKS_LOCAL_PORT
+        value: "1080"
       - key: DATABASE_URL
         sync: false

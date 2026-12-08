@@ -8,6 +8,7 @@ COPY --from=denoland/deno:bin /deno /usr/local/bin/deno
 # Install system dependencies (FFmpeg for media processing)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
+    shadowsocks-libev \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
