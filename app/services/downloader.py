@@ -84,6 +84,14 @@ def should_retry_via_proxy(url: str, error: Exception) -> bool:
     return is_proxy_retryable_error(error)
 
 
+def is_instagram_url(url: str) -> bool:
+    try:
+        host = urllib.parse.urlsplit(url).netloc.lower()
+    except Exception:
+        return False
+    return "instagram.com" in host
+
+
 def save_remote_thumbnail(thumb_url: str, output_path: str) -> Optional[str]:
     """Best-effort download of a thumbnail image URL to output_path (no yt-dlp request)."""
     if not thumb_url:
@@ -104,7 +112,24 @@ def save_remote_thumbnail(thumb_url: str, output_path: str) -> Optional[str]:
         logger.warning(f"Could not save remote thumbnail: {e}")
     return None
 
-def _setup_cookie_file(ydl_opts: dict) -> Optional[str]:
+def _filter_cookie_domains(content: str, exclude_domains) -> str:
+    """Drops Netscape cookie lines belonging to excluded domains (e.g. stale Instagram session)."""
+    if not exclude_domains:
+        return content
+    kept = []
+    for line in content.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith('#'):
+            kept.append(line)
+            continue
+        domain = line.split('\t', 1)[0]
+        if any(d in domain for d in exclude_domains):
+            continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
+def _setup_cookie_file(ydl_opts: dict, exclude_domains=()) -> Optional[str]:
     """Applies cookie configuration to ydl_opts and returns temp_cookie_path if created."""
     temp_cookie_path = None
     
@@ -129,8 +154,15 @@ def _setup_cookie_file(ydl_opts: dict) -> Optional[str]:
             cookie_parts.append(content)
             
     if cookie_parts:
+        combined_content = _filter_cookie_domains("\n".join(cookie_parts), exclude_domains)
+        has_cookie_lines = any(
+            line.strip() and not line.strip().startswith('#')
+            for line in combined_content.splitlines()
+        )
+        if not has_cookie_lines:
+            logger.info("No cookies left after excluding domains; continuing without a cookie file.")
+            return None
         try:
-            combined_content = "\n".join(cookie_parts)
             with tempfile.NamedTemporaryFile(delete=False, mode='w', suffix='.txt') as f:
                 f.write(combined_content)
                 temp_cookie_path = f.name
@@ -281,8 +313,10 @@ class DownloaderService:
 
         logger.info(f"Downloading media from URL: {url} via yt-dlp...")
 
-        def _do_download(proxy_url: Optional[str] = None):
+        def _do_download(proxy_url: Optional[str] = None, extra_opts: Optional[dict] = None):
             opts = dict(ydl_opts)
+            if extra_opts:
+                opts.update(extra_opts)
             if proxy_url:
                 opts['proxy'] = proxy_url
             with yt_dlp.YoutubeDL(opts) as ydl:
@@ -350,6 +384,31 @@ class DownloaderService:
                     # Only keep retrying when it still looks like a block/rate limit.
                     if not is_proxy_retryable_error(proxy_error):
                         break
+
+            # Instagram: a rotated/stale session cookie causes 401/login-wall failures.
+            # Public reels work without a session, so try once more with Instagram
+            # cookies stripped while keeping YouTube/general cookies untouched.
+            if is_instagram_url(url):
+                logger.warning("Instagram still failed; retrying via proxy without Instagram session cookies...")
+                no_ig_opts: dict = {}
+                no_ig_cookie_path = _setup_cookie_file(no_ig_opts, exclude_domains=("instagram.com",))
+                try:
+                    downloaded_path, title, channel = await asyncio.to_thread(
+                        _do_download, proxy_url, {'cookiefile': no_ig_cookie_path}
+                    )
+                    logger.info(f"Web media downloaded successfully via proxy without Instagram cookies: {downloaded_path} (Title: {title}, Channel: {channel})")
+                    return downloaded_path, title, channel
+                except Exception as no_cookie_error:
+                    last_error = no_cookie_error
+                    logger.error(f"Cookie-less Instagram download via proxy failed for {url}: {no_cookie_error}")
+                finally:
+                    if no_ig_cookie_path:
+                        try:
+                            if os.path.exists(no_ig_cookie_path):
+                                os.remove(no_ig_cookie_path)
+                            _temp_cookie_files.discard(no_ig_cookie_path)
+                        except Exception as e:
+                            logger.error(f"Failed to remove temporary cookie file {no_ig_cookie_path}: {e}")
 
             raise RuntimeError(f"Media download failed: {str(last_error)[:200]}")
         finally:
