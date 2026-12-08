@@ -1,5 +1,10 @@
 # تاریخچه تغییرات (Changelog)
  
+## [v0.9.5] - 1405-09-17
+### رفع خطای اجرای ss-local روی Render (حذف File Capabilities)
+- **رفع `Operation not permitted`:** پکیج Debian روی `ss-local` مقدار `cap_net_bind_service` ست می‌کند و اجرای آن در سندباکس Render با `EPERM` شکست می‌خورد؛ اکنون در Dockerfile این capability حذف می‌شود (پورت محلی ۱۰۸۰ نیازی به آن ندارد).
+- **پایداری مسیر پروکسی:** پس از این اصلاح، `ss-local` واقعاً بالا می‌آید و fallback پروکسی در زمان خطای 429/403 عمل می‌کند.
+
 ## [v0.9.4] - 1405-09-17
 ### پروکسی اختیاری yt-dlp با مسیر مستقیم → Fallback و پشتیبانی Shadowsocks
 - **تلاش مستقیم اول، پروکسی بعد:** دانلود ابتدا بدون پروکسی انجام می‌شود و فقط در صورت خطاهای `429/403`، `Sign in to confirm you're not a bot` یا `Failed to extract any player response` یک بار از طریق پروکسی retry می‌شود.

@@ -9,6 +9,7 @@ COPY --from=denoland/deno:bin /deno /usr/local/bin/deno
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     shadowsocks-libev \
+    && (setcap -r /usr/bin/ss-local 2>/dev/null || true) \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
