@@ -1,7 +1,10 @@
 import asyncio
 import logging
 import threading
+import time
 from typing import Optional
+
+import requests
 from groq import Groq
 
 try:
@@ -9,9 +12,8 @@ try:
 except ImportError:
     genai = None
 
-from deep_translator import GoogleTranslator
-
 from app.config import settings
+from app.services.proxy_manager import get_proxy_url
 from app.utils.srt import clean_srt_response, parse_srt_blocks
 
 logger = logging.getLogger("clip_srt_bot")
@@ -78,8 +80,63 @@ async def generate_gemini_text(api_key: str, prompt: str) -> str:
     raise last_exception  # type: ignore[misc]
 
 
+GOOGLE_TRANSLATE_URL = "https://clients5.google.com/translate_a/t"
+GOOGLE_MAX_ATTEMPTS = 3
+GOOGLE_CHUNK_CHAR_LIMIT = 3000
+
+
+def is_google_rate_limit(exc: Exception) -> bool:
+    """Returns True for Google anti-bot / rate-limit responses."""
+    text = str(exc).lower()
+    return "429" in text or "too many requests" in text or "sorry" in text
+
+
+def google_translate_text(text: str, proxies: Optional[dict] = None) -> str:
+    """
+    Calls Google's public `clients5` dictionary endpoint (the one Chrome uses),
+    which is far more tolerant than the `translate.google.com/m` page that
+    deep-translator hit (that page now returns HTTP 429 /sorry for datacenter IPs).
+    """
+    response = requests.get(
+        GOOGLE_TRANSLATE_URL,
+        params={
+            "client": "dict-chrome-ex",
+            "sl": "auto",
+            "tl": "fa",
+            "q": text,
+        },
+        headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36",
+            "Accept-Language": "en-US,en;q=0.9",
+        },
+        proxies=proxies,
+        timeout=30,
+    )
+    if response.status_code == 429:
+        raise RuntimeError("Google Translate HTTP 429 Too Many Requests")
+    response.raise_for_status()
+
+    try:
+        data = response.json()
+    except ValueError as e:
+        raise RuntimeError(f"Google Translate returned non-JSON response: {e}")
+
+    parts = []
+    if isinstance(data, list):
+        for item in data:
+            if isinstance(item, list) and item and isinstance(item[0], str):
+                parts.append(item[0])
+            elif isinstance(item, str):
+                parts.append(item)
+
+    translated = "".join(parts).strip()
+    if not translated:
+        raise RuntimeError("Google Translate returned an empty translation")
+    return translated
+
+
 class TranslationService:
-    """Service for translating SRT subtitles into Persian using Google Translate or AI models (Groq/Gemini)."""
+    """Service for translating SRT subtitles into Persian using Google Translate or AI models (Gemini/Groq)."""
 
     _counter_lock = threading.Lock()
     _key_index = 0
@@ -104,7 +161,7 @@ class TranslationService:
         
         Args:
             srt_content: Raw SRT subtitle content.
-            engine: "google" for Google Translate, or "ai" for Groq AI (with Gemini fallback).
+            engine: "google" for Google Translate, or "ai" for Gemini AI (with Groq fallback).
         """
         if not srt_content.strip():
             raise ValueError("Input SRT content is empty.")
@@ -116,23 +173,22 @@ class TranslationService:
 
     async def translate_with_google(self, srt_content: str) -> str:
         """
-        Translates SRT content to Persian block-by-block using Google Translate (deep-translator).
+        Translates SRT content to Persian block-by-block using Google's public
+        `clients5` dictionary endpoint (the one used by Chrome), which is much more
+        tolerant than the `translate.google.com/m` page that deep-translator hit.
+        Falls back to the SOCKS/Shadowsocks proxy when the direct call is blocked.
         Preserves exact timestamps and indices while preventing hallucinations/truncation.
         """
         blocks = parse_srt_blocks(srt_content)
         if not blocks:
             raise ValueError("Failed to parse SRT blocks for Google Translation.")
 
-        logger.info(f"Translating {len(blocks)} subtitle blocks using Google Translate API...")
+        logger.info(f"Translating {len(blocks)} subtitle blocks using Google Translate endpoint...")
 
-        def _do_google_translate(blocks_list):
-            import time
-
-            translator = GoogleTranslator(source="auto", target="fa")
+        def _do_google_translate(blocks_list, proxies=None):
             delimiter = "\n⟦§⟧\n"
-            max_char_limit = 4000
 
-            # Group blocks into chunks of at most 4000 characters
+            # Group blocks into chunks of at most GOOGLE_CHUNK_CHAR_LIMIT characters
             chunks = []
             current_chunk = []
             current_length = 0
@@ -141,10 +197,9 @@ class TranslationService:
                 clean_text = b["text"].replace(delimiter.strip(), " ").strip()
                 if not clean_text:
                     clean_text = "..."
-                
-                # Length of text plus delimiter length
+
                 added_length = len(clean_text) + len(delimiter)
-                if current_chunk and (current_length + added_length > max_char_limit):
+                if current_chunk and (current_length + added_length > GOOGLE_CHUNK_CHAR_LIMIT):
                     chunks.append(current_chunk)
                     current_chunk = [clean_text]
                     current_length = len(clean_text)
@@ -155,24 +210,28 @@ class TranslationService:
             if current_chunk:
                 chunks.append(current_chunk)
 
-            logger.info(f"Split {len(blocks_list)} blocks into {len(chunks)} Google Translate chunk(s) (<= {max_char_limit} chars each).")
+            logger.info(f"Split {len(blocks_list)} blocks into {len(chunks)} Google Translate chunk(s) (<= {GOOGLE_CHUNK_CHAR_LIMIT} chars each).")
 
             translated_texts = []
             for idx, chunk in enumerate(chunks):
                 if idx > 0:
-                    time.sleep(1.0)  # Delay between chunks to prevent rate limiting
+                    time.sleep(0.8)  # Delay between chunks to be gentle with Google
 
                 joined_text = delimiter.join(chunk)
-                try:
-                    res = translator.translate(joined_text)
-                except Exception as ex:
-                    err_msg = str(ex).lower()
-                    if "too many requests" in err_msg or "429" in err_msg:
-                        raise RuntimeError(
-                            "متن زیرنویس طولانی است و به سقف درخواست‌های مترجم گوگل رسید. "
-                            "لطفاً از موتور هوش مصنوعی (AI / Groq) برای ترجمه استفاده کنید."
-                        )
-                    raise
+                res = None
+                for attempt in range(GOOGLE_MAX_ATTEMPTS):
+                    try:
+                        res = google_translate_text(joined_text, proxies=proxies)
+                        break
+                    except Exception as ex:
+                        if attempt < GOOGLE_MAX_ATTEMPTS - 1 and is_google_rate_limit(ex):
+                            delay = 3 * (attempt + 1)
+                            logger.warning(
+                                f"Google Translate rate-limited (attempt {attempt + 1}/{GOOGLE_MAX_ATTEMPTS}); retrying in {delay}s..."
+                            )
+                            time.sleep(delay)
+                            continue
+                        raise
 
                 if not res:
                     translated_texts.extend(chunk)
@@ -183,11 +242,13 @@ class TranslationService:
                     translated_texts.extend([p.strip() for p in parts])
                 else:
                     # In case Google altered delimiters, fall back to line splitting or chunk
-                    lines = [line.strip() for line in res.splitlines() if line.strip()]
+                    lines = [line.strip() for line in res.splitlines() if line.strip() and line.strip() != "⟦§⟧"]
                     if len(lines) == len(chunk):
                         translated_texts.extend(lines)
+                    elif len(chunk) == 1:
+                        translated_texts.append(res.strip())
                     else:
-                        translated_texts.extend([parts[0].strip() if parts else ""] * len(chunk))
+                        translated_texts.extend([res.strip()] * len(chunk))
 
             translated_blocks = []
             for idx, b in enumerate(blocks_list):
@@ -202,22 +263,32 @@ class TranslationService:
             logger.info("Persian subtitle translation completed successfully via Google Translate.")
             return result
         except Exception as e:
-            logger.error(f"Google Translate failed: {e}")
-            err_str = str(e)
-            if "لطفاً از موتور" in err_str:
-                raise RuntimeError(err_str)
-            if "too many requests" in err_str.lower() or "429" in err_str:
+            logger.warning(f"Google Translate direct attempt failed: {e}")
+            if not is_google_rate_limit(e):
+                raise RuntimeError(f"Google Translate error: {e}")
+
+            proxy_url = get_proxy_url()
+            if not proxy_url:
                 raise RuntimeError(
-                    "متن زیرنویس طولانی است و سرور گوگل پاسخ نداد. "
-                    "لطفاً از موتور ترجمه هوش مصنوعی (AI / Groq) استفاده کنید."
+                    "سرویس ترجمه گوگل از این سرور در دسترس نیست (محدودیت IP). "
+                    "لطفاً از موتور هوش مصنوعی برای ترجمه استفاده کنید."
                 )
-            raise RuntimeError(f"Google Translate error: {e}")
+
+            proxies = {"http": proxy_url, "https": proxy_url}
+            logger.warning(f"Retrying Google Translate through proxy ({proxy_url})...")
+            try:
+                result = await asyncio.to_thread(_do_google_translate, blocks, proxies)
+                logger.info("Persian subtitle translation completed successfully via Google Translate (proxy).")
+                return result
+            except Exception as proxy_error:
+                logger.error(f"Google Translate via proxy failed: {proxy_error}")
+                raise RuntimeError(f"Google Translate error: {proxy_error}")
 
     async def translate_with_ai(self, srt_content: str) -> str:
         """
-        Translates input SRT content into fluent Persian (Farsi) using Groq API (openai/gpt-oss-120b).
+        Translates input SRT content into fluent Persian (Farsi) using Gemini AI first.
         Preserves exact timestamps and line numbering.
-        Falls back to Gemini API if configured and Groq fails.
+        Falls back to Groq API (openai/gpt-oss-120b) if Gemini is unavailable or fails.
         """
         system_prompt = (
             "You are a professional subtitle translator.\n"
@@ -231,12 +302,38 @@ class TranslationService:
 
         user_prompt = f"INPUT SRT:\n{srt_content}"
 
-        # 1. Primary: Try Groq API
+        # 1. Primary: Gemini AI (preferred for Persian quality)
+        gemini_keys = settings.get_gemini_api_keys()
+        gemini_last_error: Optional[Exception] = None
+        if gemini_keys and genai is not None:
+            max_attempts = len(gemini_keys)
+            full_prompt = f"{system_prompt}\n\n{user_prompt}"
+            for attempt in range(max_attempts):
+                api_key = self.get_next_gemini_api_key()
+                if not api_key:
+                    break
+
+                masked = mask_key(api_key)
+                logger.info(f"Sending SRT content to Gemini using key [{masked}] (attempt {attempt + 1}/{max_attempts})...")
+
+                try:
+                    raw_response = await generate_gemini_text(api_key, full_prompt)
+                    if raw_response:
+                        clean_srt = clean_srt_response(raw_response)
+                        logger.info(f"Persian subtitle translation completed successfully via Gemini AI with key [{masked}].")
+                        return clean_srt
+                except Exception as e:
+                    logger.warning(f"Gemini translation failed with key [{masked}]: {e}")
+                    gemini_last_error = e
+        else:
+            logger.info("No Gemini API keys configured; using Groq for translation.")
+
+        # 2. Fallback: Groq API
         groq_key = self.explicit_key or settings.groq_api_key
         model_name = settings.groq_translate_model or "openai/gpt-oss-120b"
         if groq_key:
             masked = mask_key(groq_key)
-            logger.info(f"Sending SRT content to Groq API ({model_name}) using key [{masked}]...")
+            logger.info(f"Fallback: Sending SRT content to Groq API ({model_name}) using key [{masked}]...")
 
             def _do_groq_translate(key: str):
                 client = Groq(api_key=key)
@@ -254,46 +351,28 @@ class TranslationService:
                 raw_response = await asyncio.to_thread(_do_groq_translate, groq_key)
                 if raw_response:
                     clean_srt = clean_srt_response(raw_response)
-                    logger.info("Persian subtitle translation completed successfully via Groq AI.")
+                    logger.info("Persian subtitle translation completed successfully via Groq fallback.")
                     return clean_srt
             except Exception as e:
                 logger.warning(f"Groq API translation failed with key [{masked}]: {e}")
-                if not settings.get_gemini_api_keys():
-                    raise RuntimeError(f"Groq translation error: {e}")
+                if gemini_last_error is not None:
+                    raise RuntimeError(
+                        f"Translation failed on both Gemini and Groq. "
+                        f"Last Gemini error: {gemini_last_error}; Groq error: {e}"
+                    )
+                raise RuntimeError(f"Groq translation error: {e}")
 
-        # 2. Secondary: Fallback to Gemini API if keys are available
-        gemini_keys = settings.get_gemini_api_keys()
-        if gemini_keys and genai is not None:
-            max_attempts = len(gemini_keys)
-            last_exception = None
-            for attempt in range(max_attempts):
-                api_key = self.get_next_gemini_api_key()
-                if not api_key:
-                    break
+        if gemini_last_error is not None:
+            raise RuntimeError(
+                f"Gemini translation failed and no GROQ_API_KEY is configured. Last Gemini error: {gemini_last_error}"
+            )
 
-                masked = mask_key(api_key)
-                logger.info(f"Fallback: Sending SRT content to Gemini using key [{masked}] (attempt {attempt + 1}/{max_attempts})...")
-
-                full_prompt = f"{system_prompt}\n\n{user_prompt}"
-
-                try:
-                    raw_response = await generate_gemini_text(api_key, full_prompt)
-                    if raw_response:
-                        clean_srt = clean_srt_response(raw_response)
-                        logger.info(f"Persian subtitle translation completed successfully via Gemini fallback with key [{masked}].")
-                        return clean_srt
-                except Exception as e:
-                    logger.warning(f"Gemini API fallback call failed with key [{masked}]: {e}")
-                    last_exception = e
-
-            raise RuntimeError(f"Translation failed on both Groq and Gemini. Last Gemini error: {last_exception}")
-
-        raise RuntimeError("No valid API Key (GROQ_API_KEY) configured for translation.")
+        raise RuntimeError("No valid API key (GEMINI_API_KEY or GROQ_API_KEY) configured for translation.")
 
     async def generate_persian_subject(self, srt_content: str) -> str:
         """
         Analyzes the first 10 text blocks of input SRT content and generates a short Persian subject/headline.
-        Uses Groq AI with fallback to Gemini.
+        Uses Gemini AI first, with fallback to Groq.
         """
         if not srt_content.strip():
             return "خلاصه ویدیو"
@@ -329,9 +408,32 @@ class TranslationService:
                 cleaned = cleaned[6:].strip()
             return cleaned or "خلاصه ویدیو"
 
+        # 1. Primary: Gemini AI
+        gemini_keys = settings.get_gemini_api_keys()
+        if gemini_keys and genai is not None:
+            max_attempts = len(gemini_keys)
+            full_prompt = f"{system_prompt}\n\n{user_prompt}"
+            for attempt in range(max_attempts):
+                api_key = self.get_next_gemini_api_key()
+                if not api_key:
+                    break
+
+                masked = mask_key(api_key)
+                logger.info(f"Generating Persian subject via Gemini using key [{masked}] (attempt {attempt + 1}/{max_attempts})...")
+
+                try:
+                    raw_response = await generate_gemini_text(api_key, full_prompt)
+                    if raw_response:
+                        subj = _clean_subject(raw_response)
+                        logger.info(f"Generated Persian subject via Gemini: {subj}")
+                        return subj
+                except Exception as e:
+                    logger.warning(f"Gemini subject generation failed with key [{masked}]: {e}")
+
+        # 2. Fallback: Groq
         if groq_key:
             masked = mask_key(groq_key)
-            logger.info(f"Generating Persian subject via Groq API ({model_name})...")
+            logger.info(f"Fallback: Generating Persian subject via Groq API ({model_name})...")
 
             def _do_groq_subject(key: str):
                 client = Groq(api_key=key)
@@ -349,29 +451,10 @@ class TranslationService:
                 raw_response = await asyncio.to_thread(_do_groq_subject, groq_key)
                 if raw_response:
                     subj = _clean_subject(raw_response)
-                    logger.info(f"Generated Persian subject via Groq: {subj}")
+                    logger.info(f"Generated Persian subject via Groq fallback: {subj}")
                     return subj
             except Exception as e:
                 logger.warning(f"Groq subject generation failed: {e}")
-
-        gemini_keys = settings.get_gemini_api_keys()
-        if gemini_keys and genai is not None:
-            max_attempts = len(gemini_keys)
-            for attempt in range(max_attempts):
-                api_key = self.get_next_gemini_api_key()
-                if not api_key:
-                    break
-
-                full_prompt = f"{system_prompt}\n\n{user_prompt}"
-
-                try:
-                    raw_response = await generate_gemini_text(api_key, full_prompt)
-                    if raw_response:
-                        subj = _clean_subject(raw_response)
-                        logger.info(f"Generated Persian subject via Gemini fallback: {subj}")
-                        return subj
-                except Exception as e:
-                    logger.warning(f"Gemini subject generation failed: {e}")
 
         return "خلاصه ویدیو"
 

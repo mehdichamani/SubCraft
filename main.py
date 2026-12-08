@@ -304,7 +304,7 @@ async def about_page():
             <h2 class="font-bold text-slate-200">🛠 تکنولوژی‌ها و خدمات:</h2>
             <ul class="space-y-1.5 text-xs text-slate-300">
                 <li>• <b>تبدیل گفتار به متن (STT):</b> Groq Whisper API (<code class="text-slate-400">whisper-large-v3</code>)</li>
-                <li>• <b>ترجمه هوشمند:</b> Groq AI (<code class="text-slate-400">{settings.groq_translate_model}</code>) / Google Gemini</li>
+                <li>• <b>ترجمه هوشمند:</b> Google Gemini / Groq AI (<code class="text-slate-400">{settings.groq_translate_model}</code>)</li>
                 <li>• <b>پردازش مدیا:</b> FFmpeg (استخراج صدا ۱۶kHz و چسباندن زیرنویس سافت‌ساب) + Mutagen (ID3v2 Synced LRC)</li>
                 <li>• <b>فریم‌ورک وب & وب‌هوک:</b> FastAPI + python-telegram-bot</li>
                 <li>• <b>میزبانی سرور:</b> Render.com Free Tier</li>
@@ -534,7 +534,7 @@ async def web_studio_page():
                     <div>
                         <label class="block text-xs font-semibold text-slate-300 mb-1.5">🧠 موتور ترجمه</label>
                         <select id="translationEngine" class="w-full bg-slate-900 border border-slate-700/80 rounded-xl px-3 py-2.5 text-xs text-slate-200 focus:outline-none focus:border-indigo-500">
-                            <option value="ai" selected>🤖 هوش مصنوعی (Groq AI)</option>
+                            <option value="ai" selected>🤖 هوش مصنوعی (Gemini / Groq)</option>
                             <option value="google">🌐 گوگل ترنسلیت (Google API)</option>
                         </select>
                     </div>

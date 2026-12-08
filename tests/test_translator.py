@@ -32,11 +32,9 @@ class TestGroqTranslator(unittest.TestCase):
         mock_groq_cls.assert_called_once_with(api_key="gsk_test_key_12345")
         mock_groq_instance.chat.completions.create.assert_called_once()
 
-    @patch("app.services.translator.GoogleTranslator")
-    def test_translate_to_persian_google_success(self, mock_translator_cls):
-        mock_translator_instance = MagicMock()
-        mock_translator_cls.return_value = mock_translator_instance
-        mock_translator_instance.translate_batch.return_value = ["سلام دنیا!"]
+    @patch("app.services.translator.google_translate_text")
+    def test_translate_to_persian_google_success(self, mock_google_translate):
+        mock_google_translate.return_value = "سلام دنیا!"
 
         translator = TranslationService()
         sample_srt = "1\n00:00:01,000 --> 00:00:04,000\nHello World!"
@@ -45,8 +43,8 @@ class TestGroqTranslator(unittest.TestCase):
 
         self.assertIn("سلام دنیا!", result)
         self.assertIn("00:00:01,000 --> 00:00:04,000", result)
-        mock_translator_cls.assert_called_once_with(source="auto", target="fa")
-        mock_translator_instance.translate_batch.assert_called_once_with(["Hello World!"])
+        mock_google_translate.assert_called_once()
+        self.assertEqual(mock_google_translate.call_args[0][0], "Hello World!")
 
 
 if __name__ == "__main__":
