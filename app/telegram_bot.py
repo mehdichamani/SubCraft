@@ -402,6 +402,10 @@ async def process_media_job(update: Update, context: ContextTypes.DEFAULT_TYPE, 
             input_path, title, channel = await DownloaderService.download_web_media(url, work_dir)
             is_video = input_path.lower().endswith((".mp4", ".mkv", ".webm", ".mov", ".avi"))
 
+            # Non-YouTube posters are captured during the real download (no extra API call).
+            if not has_web_thumb and os.path.exists(poster_path) and os.path.getsize(poster_path) > 0:
+                await _send_poster_if_available("🖼️ <b>پوستر رسانه دریافت شد.</b>\n🌐 رسانه از لینک دانلود شد.")
+
         else:
             job_tracker.update_job(job_id, status="error", error_message="Unsupported media format")
             await safe_update_status(status_msg, "❓ فرمت فایل پشتیبانی نمی‌شود. لطفاً ویدیو، صدا یا لینک ویدیو بفرستید.")

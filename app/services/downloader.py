@@ -5,6 +5,7 @@ import os
 import re
 import tempfile
 import atexit
+import urllib.parse
 import urllib.request
 from typing import Optional, Tuple
 import yt_dlp
@@ -46,17 +47,62 @@ from app.services.cookie_manager import cookie_manager
 from app.services.proxy_manager import get_proxy_url
 
 PROXY_RETRY_MARKERS = (
-    "429", "403", "too many requests", "forbidden",
+    "429", "403", "401", "too many requests", "forbidden", "unauthorized",
     "sign in to confirm", "not a bot", "confirm you're not a bot",
     "failed to extract any player response", "unable to download",
-    "unable to extract", "http error 5",
+    "unable to extract", "video info extraction failed", "http error 5",
+    # Instagram / TikTok login walls: HTML page returned instead of JSON
+    "failed to parse json", "<!doctype", "login required", "checkpoint_required",
+    "rate limit", "rate-limit", "temporarily blocked", "requested content is not available",
 )
+
+# Platforms known to be sensitive to datacenter-IP blocking. For these we always
+# try the proxy after a failure, even when the error text is not a known marker.
+PROXY_RETRY_HOSTS = (
+    "youtube.com", "youtu.be", "instagram.com", "tiktok.com",
+    "facebook.com", "fb.watch", "twitter.com", "x.com",
+)
+
+PROXY_MAX_ATTEMPTS = 2
+PROXY_RETRY_DELAY_SECONDS = 4
 
 
 def is_proxy_retryable_error(error: Exception) -> bool:
-    """Returns True when a failure looks like a YouTube IP block/rate limit worth retrying via proxy."""
+    """Returns True when a failure looks like an IP block/rate limit worth retrying via proxy."""
     text = str(error).lower()
     return any(marker in text for marker in PROXY_RETRY_MARKERS)
+
+
+def should_retry_via_proxy(url: str, error: Exception) -> bool:
+    """Retries known blocked platforms through the proxy regardless of the exact error text."""
+    try:
+        host = urllib.parse.urlsplit(url).netloc.lower()
+    except Exception:
+        host = ""
+    if any(domain in host for domain in PROXY_RETRY_HOSTS):
+        return True
+    return is_proxy_retryable_error(error)
+
+
+def save_remote_thumbnail(thumb_url: str, output_path: str) -> Optional[str]:
+    """Best-effort download of a thumbnail image URL to output_path (no yt-dlp request)."""
+    if not thumb_url:
+        return None
+    if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
+        return output_path
+    try:
+        req = urllib.request.Request(
+            thumb_url,
+            headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp, open(output_path, 'wb') as f:
+            f.write(resp.read())
+        if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
+            logger.info(f"Media poster saved to {output_path}")
+            return output_path
+    except Exception as e:
+        logger.warning(f"Could not save remote thumbnail: {e}")
+    return None
 
 def _setup_cookie_file(ydl_opts: dict) -> Optional[str]:
     """Applies cookie configuration to ydl_opts and returns temp_cookie_path if created."""
@@ -195,61 +241,18 @@ class DownloaderService:
     @staticmethod
     async def fetch_web_thumbnail(url: str, output_path: str) -> Optional[str]:
         """
-        Fetches web media thumbnail without downloading the video payload.
-        Saves thumbnail image to output_path and returns output_path if successful.
-        For YouTube, the poster is fetched straight from i.ytimg.com CDN without an extra yt-dlp request.
+        Fetches a poster before downloading the media payload.
+
+        YouTube posters come straight from the i.ytimg.com CDN (no yt-dlp request).
+        Other platforms are skipped here on purpose: an extra extract_info request
+        doubles the load on Instagram/TikTok (which are already rate-limited) and
+        used to break the whole request. Their poster is captured from the info
+        returned by the real download instead (see download_web_media).
         """
         video_id = extract_youtube_video_id(url)
         if video_id:
             return download_youtube_thumbnail(video_id, output_path)
-
-        ydl_opts = {
-            'verbose': True,
-            'skip_download': True,
-            'logger': logger,
-            'http_headers': {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36',
-                'Accept-Language': 'en-US,en;q=0.9',
-            }
-        }
-        temp_cookie_path = _setup_cookie_file(ydl_opts)
-
-        def _get_thumb():
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=False)
-                if not info:
-                    return None
-                thumb_url = info.get('thumbnail')
-                if not thumb_url and info.get('thumbnails'):
-                    thumb_url = info['thumbnails'][-1].get('url')
-                if not thumb_url:
-                    return None
-
-                req = urllib.request.Request(
-                    thumb_url,
-                    headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
-                )
-                with urllib.request.urlopen(req, timeout=10) as resp, open(output_path, 'wb') as f:
-                    f.write(resp.read())
-
-                if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
-                    logger.info(f"Web thumbnail downloaded successfully to {output_path}")
-                    return output_path
-                return None
-
-        try:
-            return await asyncio.to_thread(_get_thumb)
-        except Exception as e:
-            logger.warning(f"Could not fetch web thumbnail for {url}: {e}")
-            return None
-        finally:
-            if temp_cookie_path:
-                try:
-                    if os.path.exists(temp_cookie_path):
-                        os.remove(temp_cookie_path)
-                    _temp_cookie_files.discard(temp_cookie_path)
-                except Exception as e:
-                    logger.error(f"Failed to remove temporary cookie file {temp_cookie_path}: {e}")
+        return None
 
     @staticmethod
     async def download_web_media(url: str, output_dir: str) -> Tuple[str, str, str]:
@@ -293,6 +296,13 @@ class DownloaderService:
                 title = info.get("title") or info.get("fulltitle") or "Video"
                 channel = info.get("channel") or info.get("uploader") or info.get("uploader_id") or "Unknown Channel"
 
+                # Poster comes from the info we already fetched, so no extra API request.
+                thumb_url = info.get("thumbnail")
+                if not thumb_url and info.get("thumbnails"):
+                    thumb_url = info["thumbnails"][-1].get("url")
+                if thumb_url:
+                    save_remote_thumbnail(thumb_url, os.path.join(output_dir, "poster.jpg"))
+
                 filename = ydl.prepare_filename(info)
                 # If downloaded file has different extension (e.g. mkv/webm), locate actual downloaded file
                 if os.path.exists(filename):
@@ -314,19 +324,34 @@ class DownloaderService:
         except Exception as e:
             logger.warning(f"Direct yt-dlp download failed for {url}: {e}")
 
-            proxy_url = get_proxy_url() if is_proxy_retryable_error(e) else None
-            if not proxy_url:
+            if not should_retry_via_proxy(url, e):
                 logger.error(f"yt-dlp download failed for {url}: {e}")
                 raise RuntimeError(f"Media download failed: {str(e)[:200]}")
 
-            logger.warning(f"Retrying yt-dlp download via proxy ({proxy_url}) for {url}...")
-            try:
-                downloaded_path, title, channel = await asyncio.to_thread(_do_download, proxy_url)
-                logger.info(f"Web media downloaded successfully via proxy: {downloaded_path} (Title: {title}, Channel: {channel})")
-                return downloaded_path, title, channel
-            except Exception as proxy_error:
-                logger.error(f"yt-dlp download via proxy failed for {url}: {proxy_error}")
-                raise RuntimeError(f"Media download failed: {str(proxy_error)[:200]}")
+            proxy_url = get_proxy_url()
+            if not proxy_url:
+                logger.error(f"yt-dlp download failed and no proxy is available for {url}: {e}")
+                raise RuntimeError(f"Media download failed: {str(e)[:200]}")
+
+            last_error: Exception = e
+            for attempt in range(1, PROXY_MAX_ATTEMPTS + 1):
+                if attempt > 1:
+                    delay = PROXY_RETRY_DELAY_SECONDS * attempt
+                    logger.warning(f"Waiting {delay}s before proxy retry {attempt}/{PROXY_MAX_ATTEMPTS} for {url}...")
+                    await asyncio.sleep(delay)
+                logger.warning(f"Retrying yt-dlp download via proxy ({proxy_url}) - attempt {attempt}/{PROXY_MAX_ATTEMPTS} for {url}...")
+                try:
+                    downloaded_path, title, channel = await asyncio.to_thread(_do_download, proxy_url)
+                    logger.info(f"Web media downloaded successfully via proxy: {downloaded_path} (Title: {title}, Channel: {channel})")
+                    return downloaded_path, title, channel
+                except Exception as proxy_error:
+                    last_error = proxy_error
+                    logger.error(f"yt-dlp download via proxy failed (attempt {attempt}/{PROXY_MAX_ATTEMPTS}) for {url}: {proxy_error}")
+                    # Only keep retrying when it still looks like a block/rate limit.
+                    if not is_proxy_retryable_error(proxy_error):
+                        break
+
+            raise RuntimeError(f"Media download failed: {str(last_error)[:200]}")
         finally:
             if temp_cookie_path:
                 try:
