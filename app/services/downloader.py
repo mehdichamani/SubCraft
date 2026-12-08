@@ -92,6 +92,38 @@ URL_REGEX = re.compile(
     r'http[s]?://(?:[a-zA-Z]|[0-9]|[$-_@.&+]|[!*\\(\\),]|(?:%[0-9a-fA-F][0-9a-fA-F]))+'
 )
 
+YOUTUBE_ID_REGEX = re.compile(
+    r'(?:youtu\.be/|youtube\.com/(?:watch\?(?:[^\s#]*&)?v=|shorts/|embed/|live/|v/))([A-Za-z0-9_-]{11})(?:[?&#]|$)'
+)
+
+
+def extract_youtube_video_id(url: str) -> Optional[str]:
+    """Extracts the 11-char YouTube video id from common URL shapes."""
+    if not url:
+        return None
+    match = YOUTUBE_ID_REGEX.search(url.strip())
+    return match.group(1) if match else None
+
+
+def download_youtube_thumbnail(video_id: str, output_path: str) -> Optional[str]:
+    """Downloads a YouTube poster directly from the i.ytimg.com CDN (no yt-dlp request needed)."""
+    for variant in ("maxresdefault.jpg", "hqdefault.jpg"):
+        thumb_url = f"https://i.ytimg.com/vi/{video_id}/{variant}"
+        try:
+            req = urllib.request.Request(
+                thumb_url,
+                headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp, open(output_path, 'wb') as f:
+                f.write(resp.read())
+            if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
+                logger.info(f"YouTube poster downloaded directly from CDN ({variant}) to {output_path}")
+                return output_path
+        except Exception as e:
+            logger.warning(f"CDN poster {variant} failed for {video_id}: {e}")
+    return None
+
+
 class DownloaderService:
     """Service to handle Telegram media downloads and web media downloads via yt-dlp."""
 
@@ -151,7 +183,12 @@ class DownloaderService:
         """
         Fetches web media thumbnail without downloading the video payload.
         Saves thumbnail image to output_path and returns output_path if successful.
+        For YouTube, the poster is fetched straight from i.ytimg.com CDN without an extra yt-dlp request.
         """
+        video_id = extract_youtube_video_id(url)
+        if video_id:
+            return download_youtube_thumbnail(video_id, output_path)
+
         ydl_opts = {
             'verbose': True,
             'skip_download': True,
